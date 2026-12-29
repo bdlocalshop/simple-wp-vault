@@ -1,0 +1,298 @@
+### Prompt 1 ###
+
+Read PRD.md, SKILLS.md, and AGENT.md carefully before writing any code.
+
+Your task for Phase 1 is to scaffold the core plugin structure and bootstrap for "Simple WP Vault" (slug: `simple-wp-vault`, prefix: `swv_` / `SWV_`).
+
+Requirements:
+1. Create the folder structure following AGENT.md:
+   - `simple-wp-vault.php` (main plugin bootstrap file)
+   - `uninstall.php` (clean removal of options and cron hooks on uninstall, without deleting user backup archives unless explicitly opted in later)
+   - `includes/`
+     - `class-swv-autoloader.php` (or clean class loader)
+     - `class-swv-activator.php` (activation/deactivation logic)
+     - `class-swv-storage.php` (local backup directory creation, security hardening, and helper paths)
+     - `class-swv-admin.php` (admin menu registration and asset enqueuing)
+     - `class-swv-ajax.php` (empty AJAX router skeleton registered only via `wp_ajax_swv_*`)
+   - `assets/css/swv-admin.css`
+   - `assets/js/swv-admin.js` (Vanilla JS only, no jQuery dependency required)
+   - `languages/` (placeholder `index.php`)
+   - Add an empty `index.php` inside every folder to prevent directory listing.
+
+2. Main bootstrap (`simple-wp-vault.php`):
+   - Standard WordPress plugin header (Name: Simple WP Vault, Text Domain: `simple-wp-vault`, Requires at least: 6.0, Requires PHP: 7.4).
+   - Guard against direct access (`defined( 'ABSPATH' ) || exit;`).
+   - Reject Multisite gracefully with an admin notice (Single-Site only).
+   - Define constants: `SWV_VERSION`, `SWV_PLUGIN_DIR`, `SWV_PLUGIN_URL`, `SWV_PLUGIN_BASENAME`, `SWV_BACKUP_DIR_NAME` (`swv-backups`).
+   - Strictly NO custom REST API routes (`register_rest_route` must never be used).
+   - Initialize only the core classes cleanly on `plugins_loaded`.
+
+3. Activation & Protected Storage (`class-swv-activator.php` & `class-swv-storage.php`):
+   - On activation, create `wp-content/swv-backups/` (or inside uploads if non-writable, clearly centralized via `SWV_Storage::get_backup_dir()`).
+   - Protect the backup directory automatically with:
+     - `.htaccess` (`Options -Indexes`, `Deny from all` / Apache 2.4 `Require all denied`)
+     - `web.config` (for IIS compatibility)
+     - `index.php` (`<?php // Silence is golden.`)
+   - Seed default plugin options inside a single serialized option `swv_settings` (only if it does not already exist) using `swv_` prefix.
+   - Deactivation hook should clear scheduled `swv_*` WP-Cron events cleanly without deleting backup files.
+
+4. Admin Menu Shell (`class-swv-admin.php`):
+   - Add a top-level menu item "Simple WP Vault" (capability: `manage_options`, slug: `simple-wp-vault`) with placeholder tabs: Backups, Schedule, Google Drive, Restore, Settings, and Logs.
+   - Enqueue `swv-admin.css` and `swv-admin.js` ONLY on the plugin's own admin page (`toplevel_page_simple-wp-vault`).
+   - Localize `swvAdminData` with `ajaxUrl` (`admin_url( 'admin-ajax.php' )`) and a dedicated nonce (`swv_admin_nonce`).
+   - Include a quick environment check banner on the dashboard showing PHP version, `ZipArchive` status, `gzopen` status, `curl` status, and whether the backup directory is writable.
+
+Do NOT build the backup engine, Google Drive OAuth, or restore logic yet—keep this prompt strictly to Phase 1 scaffolding and verify there are no PHP warnings or notices in PHP 8.x on XAMPP.
+
+### Prompt 2 ###
+
+Read PRD.md, SKILLS.md, and AGENT.md carefully before writing any code.
+
+Your task for Phase 2 is to build the Settings UI, WP-Cron Scheduler, Local-Only Retention Cleaner, and Logger for "Simple WP Vault" (slug: `simple-wp-vault`, prefix: `swv_` / `SWV_`).
+
+Requirements:
+1. New Classes under `includes/` (follow `class-swv-*.php` naming and autoload cleanly):
+   - `class-swv-logger.php`:
+     - Writes timestamped log entries (`INFO`, `WARNING`, `ERROR`) to a protected log file inside `SWV_Storage::get_backup_dir() . '/logs/swv.log'` (ensure `logs/` has its own `index.php` and `.htaccess` deny rule).
+     - Methods: `log( $message, $level = 'INFO' )`, `get_recent_logs( $limit = 100 )`, `clear_logs()`.
+     - Keep log file size bounded (simple rotate/truncate when exceeding ~2 MB).
+   - `class-swv-scheduler.php`:
+     - Manages WP-Cron events using the WordPress site timezone (`wp_timezone()`):
+       - `swv_scheduled_backup_event` (backup frequency: `manual`, `daily`, `weekly`, `monthly`, plus exact `HH:MM` start time)
+       - `swv_scheduled_gdrive_upload_event` (separate Google Drive upload schedule: enabled toggle, frequency, and `HH:MM` start time; store placeholder hook handler that logs a message until Phase 5 wires Drive uploads)
+       - `swv_local_retention_cleanup_event` (runs daily or after backups to enforce local retention)
+     - Register custom cron intervals if needed (`swv_weekly`, `swv_monthly`) so scheduling works reliably across WP versions.
+     - Provide `reschedule_all( array $settings )`, `clear_all()`, and `get_next_runs()` (returning formatted next run timestamps in site timezone).
+   - `class-swv-retention.php`:
+     - Enforces **local-only** retention (Google Drive files are NEVER deleted by this plugin).
+     - Scans `SWV_Storage::get_backup_dir()` for backup folders/sets grouped by unique backup ID (e.g., `swv-backup-YYYYMMDD-HHMMSS-<hash>`).
+     - Skips any backup set marked as `in_progress` (e.g., has an active `.lock` or manifest status != `complete`).
+     - Deletes oldest complete local backup sets when count exceeds `local_keep_count` (e.g., keep last 3, 5, 10, or custom integer >= 1).
+     - Strict path safety: verify `realpath()` is strictly inside `SWV_Storage::get_backup_dir()` before unlinking/removing anything.
+     - Log every deleted backup set and return a summary array (`deleted_count`, `kept_count`, `errors`).
+
+2. Settings Storage & Validation:
+   - Use the single option `swv_settings` with safe defaults and a strict sanitizer method:
+     - `backup_frequency` (`manual` | `daily` | `weekly` | `monthly`)
+     - `backup_time` (`HH:MM`, 24-hour format)
+     - `local_retention_enabled` (bool)
+     - `local_keep_count` (int, preset UI options: 3, 5, 10, or custom 1–100)
+     - `gdrive_schedule_enabled` (bool)
+     - `gdrive_upload_frequency` (`after_backup` | `daily` | `weekly`)
+     - `gdrive_upload_time` (`HH:MM`)
+     - `chunk_size_mb` (int, default `50`, allowed range `10`–`100`)
+     - `custom_exclusions` (newline-separated relative paths under `wp-content/`, e.g. `cache/`, `upgrade/`, `wflogs/`; always force-exclude `swv-backups/`)
+   - Do NOT overwrite existing Google Drive credential fields if they exist in `swv_settings`.
+
+3. Admin UI Tabs (`class-swv-admin.php`, `assets/css/swv-admin.css`, `assets/js/swv-admin.js`):
+   - **Schedule tab:**
+     - Form controls for Backup Frequency, Backup Time (showing current WP site timezone), Local Retention enable toggle, Keep Last N selector (3 / 5 / 10 / Custom input), and Google Drive Upload Schedule controls.
+     - Display a "Next Scheduled Runs" status box pulling live values from `SWV_Scheduler::get_next_runs()`.
+     - Include a **"Run Local Cleanup Now"** button.
+   - **Settings tab:**
+     - Archive Chunk Size (default 50 MB) and Custom `wp-content/` Exclusions textarea.
+     - Clear note that local retention never deletes Google Drive backups.
+   - **Logs tab:**
+     - Displays recent log entries in a clean scrollable monospace box with **Refresh Logs** and **Clear Logs** buttons.
+   - Save settings and trigger actions via Vanilla JS `fetch()` calls to `admin-ajax.php` (NO jQuery required, NO REST API routes).
+   - Show clear inline success/error toast notices in the admin UI.
+
+4. AJAX Endpoints (`class-swv-ajax.php`):
+   - Register exclusively via `wp_ajax_swv_*`:
+     - `wp_ajax_swv_save_settings` (verifies `swv_admin_nonce` + `current_user_can( 'manage_options' )`, sanitizes, updates `swv_settings`, calls `SWV_Scheduler::reschedule_all()`, returns updated next runs).
+     - `wp_ajax_swv_run_retention` (runs `SWV_Retention::cleanup()` and returns summary).
+     - `wp_ajax_swv_get_logs` (returns recent logs).
+     - `wp_ajax_swv_clear_logs` (clears log file).
+
+5. Isolation & Safety Check:
+   - Strictly NO `register_rest_route` calls anywhere.
+   - All functions, classes, options, nonces, and cron hooks use `swv_` / `SWV_` prefixes.
+   - Escape all output (`esc_html`, `esc_attr`, `esc_textarea`) and verify nonces + `manage_options` on every AJAX handler.
+
+Do NOT build the actual database dump, file zipping, Google Drive OAuth, or restore engine yet—keep this prompt strictly to Phase 2. Verify zero PHP notices/warnings on PHP 8.x in XAMPP.
+
+
+### Prompt 3 ###
+
+
+Read PRD.md, SKILLS.md, and AGENT.md carefully before writing any code.
+
+Your task for Phase 3 is to build the core Backup Engine for "Simple WP Vault" (slug: `simple-wp-vault`, prefix: `swv_` / `SWV_`), producing separate `database.sql.gz` and chunked `wp-content-part-N.zip` archives (default 50 MB per chunk) via batched `admin-ajax.php` execution and WP-Cron.
+
+Requirements:
+1. New Classes under `includes/` (autoload cleanly, `swv_` / `SWV_` prefix):
+   - `class-swv-db-exporter.php`:
+     - Pure PHP database exporter using `$wpdb` (no `exec()` or `mysqldump` dependency).
+     - Exports all tables matching the current site's `$wpdb->prefix` (plus a header comment recording original `site_url`, `home_url`, `table_prefix`, `wp_version`, `php_version`, and backup timestamp for Phase 4 restore).
+     - Supports batched/resumable execution: export `SHOW CREATE TABLE` and rows in chunks (e.g., 500–1000 rows per step) tracking `(table_index, row_offset)` in the backup job state.
+     - Writes properly escaped SQL `INSERT` statements (handling `NULL`, binary/blob safety via `0x...` hex if needed, and UTF-8 / `utf8mb4` strings).
+     - Streams/appends compressed output directly to `database.sql.gz` using `gzopen()` / `gzwrite()` / `gzclose()`. Include a clean fallback to plain `database.sql` if `gzopen` is unavailable on a host, recording the actual filename in `manifest.json`.
+   - `class-swv-file-archiver.php`:
+     - Recursively scans `WP_CONTENT_DIR` into a flat manifest list file (`file-list.json` or newline-delimited `file-list.txt`) inside the backup job folder so memory stays low even on large sites.
+     - Force-excludes `swv-backups/` (the plugin's own backup folder), and applies both sensible defaults (`debug.log`, `upgrade/`, `cache/`) and the admin's `custom_exclusions` from `swv_settings`.
+     - Archives files in batches (e.g., max ~150 files or ~12 seconds per step) using `ZipArchive`.
+     - **50 MB chunk splitting:** Reads `chunk_size_mb` from `swv_settings` (default `50` MB). Before adding a file (or after flushing a batch when the current zip exceeds the target limit), close the current archive `wp-content-part-{N}.zip` and start `wp-content-part-{N+1}.zip`. Preserve relative paths starting with `wp-content/...` inside each zip so manual extraction over a fresh site works cleanly.
+     - If a single file exceeds the chunk limit, place it into its own `wp-content-part-{N}.zip` rather than failing or looping infinitely.
+     - Record each completed part filename and byte size in `manifest.json`.
+   - `class-swv-backup-engine.php`:
+     - Orchestrates a backup job stored in `SWV_Storage::get_backup_dir() . '/' . $backup_id . '/'` where `$backup_id` follows `swv-backup-YYYYMMDD-HHMMSS-<6-char-random-hex>`.
+     - Maintains `state.json` (in-progress cursor: `phase`, `db_table_index`, `db_row_offset`, `file_cursor`, `current_part`, `total_files`, `processed_files`, `started_at`, `status`) and a final `manifest.json` (`backup_id`, `status`, `created_at`, `site_url`, `home_url`, `table_prefix`, `db_file`, `db_size`, `content_parts[]`, `total_size`).
+     - Phases executed step-by-step via `run_step( $backup_id )`:
+       1. `init` — create backup folder, acquire lock file (`backup.lock`), list DB tables.
+       2. `export_db` — run one batch of `SWV_DB_Exporter`.
+       3. `scan_files` — generate `wp-content/` file list honoring exclusions.
+       4. `zip_files` — run one batch of `SWV_File_Archiver`.
+       5. `finalize` — write `manifest.json` (`status: "complete"`), delete temporary `state.json`, `file-list.txt`, and `backup.lock`, log completion, and trigger `SWV_Retention::cleanup()` for local-only retention.
+     - Supports `cancel_backup( $backup_id )` (cleanly removes the incomplete job directory after `realpath()` verification).
+     - Supports `list_backups()` (scans backup folders, reads `manifest.json`, returns newest-first array).
+     - Supports `delete_backup( $backup_id )` (strict `realpath()` containment check before deleting).
+     - Wire `swv_scheduled_backup_event` in `SWV_Scheduler` to run the backup engine automatically (looping steps with safe execution time guards or re-scheduling a single immediate continuation event `swv_continue_backup_event` if more steps remain).
+
+2. AJAX Endpoints (`class-swv-ajax.php`):
+   - Register exclusively via `wp_ajax_swv_*` (NO `register_rest_route`):
+     - `wp_ajax_swv_start_backup` — verifies nonce + `manage_options`, initializes a new backup job, returns `backup_id` and initial progress.
+     - `wp_ajax_swv_step_backup` — executes the next step for `backup_id`, returns `{ phase, progress_percent, message, done, manifest }`.
+     - `wp_ajax_swv_cancel_backup` — cancels and cleans up an in-progress backup job.
+     - `wp_ajax_swv_list_backups` — returns all completed backup sets and metadata.
+     - `wp_ajax_swv_delete_backup` — deletes a specific backup set by `backup_id`.
+     - `wp_ajax_swv_download_file` — streams a requested backup artifact (`database.sql.gz` or `wp-content-part-N.zip`) through PHP after verifying nonce, `manage_options`, `basename()` sanitization, and `realpath()` containment inside `SWV_Storage::get_backup_dir()`. Use `readfile()` in chunks with proper `Content-Disposition: attachment` headers.
+
+3. Backups Tab UI (`class-swv-admin.php`, `assets/css/swv-admin.css`, `assets/js/swv-admin.js`):
+   - Build a clean **Backups** tab with:
+     - Primary **"Create Backup Now"** button.
+     - Hidden-by-default progress panel (shown during backup) featuring an animated progress bar, percentage readout, current phase label (e.g., "Exporting database...", "Archiving wp-content (part 1)..."), and a **"Cancel Backup"** button.
+     - Vanilla JS polling loop calling `swv_start_backup` then repeatedly `swv_step_backup` until `done: true`, refreshing the backup list automatically on completion.
+     - **Backup History Table** showing: Date/Time (site timezone), Backup ID, Total Size, Status badge (`Complete` / `Incomplete`), individual download links for `database.sql.gz` and each `wp-content-part-N.zip`, and a **Delete** button (with confirmation prompt).
+   - Keep zero jQuery dependencies and zero REST API routes.
+
+4. Security & Isolation Check:
+   - Strictly `swv_` / `SWV_` prefixes everywhere.
+   - Escape all output and verify nonces + `current_user_can( 'manage_options' )` on every AJAX/download handler.
+   - Verify no PHP warnings, deprecated notices, or fatal errors on PHP 8.x in XAMPP.
+
+Do NOT build the One-Click Restore engine or Google Drive OAuth upload yet—keep this prompt strictly to Phase 3.
+
+
+### Prompt 4 ###
+
+Read PRD.md, SKILLS.md, and AGENT.md carefully before writing any code.
+
+Your task for Phase 4 is to build the One-Click Restore Engine for "Simple WP Vault" (slug: `simple-wp-vault`, prefix: `swv_` / `SWV_`), supporting local backup restoration with automatic domain/URL change detection and serialization-safe search-and-replace—communicating strictly via `admin-ajax.php` (zero custom REST API routes).
+
+Requirements:
+1. New Classes under `includes/` (autoload cleanly, `swv_` / `SWV_` prefix):
+   - `class-swv-serializer.php`:
+     - Pure PHP serialization-safe search-and-replace helper (no `exec()` or WP-CLI dependency).
+     - Recursively traverses strings, arrays, and PHP objects (`stdClass` / `__PHP_Incomplete_Class`-safe) when unserializing values so string byte lengths are always recalculated properly on re-serialization.
+     - Safely handles nested serialized data (serialized strings inside serialized arrays/objects) and JSON-encoded URLs (e.g., escaped slashes `https:\/\/example.com` used by page builders like Elementor/Gutenberg).
+     - Provides `replace_in_value( $data, $search, $replace )` and `search_replace_tables( $old_url, $new_url, $table_prefix, $batch_state )` that scans text/longtext columns in batches (skipping `guid` columns if preferred, or handling `siteurl`/`home` cleanly first) so large databases don't hit PHP timeout limits.
+   - `class-swv-db-importer.php`:
+     - Pure PHP chunked SQL importer using `$wpdb` (no `exec()` or `mysql` CLI dependency).
+     - Reads `database.sql.gz` (via `gzopen()` / `gzgets()`) or plain `database.sql` (via `fopen()` / `fgets()`) tracking the exact byte offset in restore state so each AJAX step processes a bounded batch (e.g., ~200–300 queries or ~10 seconds per step).
+     - Properly reassembles multi-line SQL statements terminated by `;` outside quoted strings and ignores SQL comment headers (`-- ...`).
+     - Temporarily disables foreign key checks (`SET FOREIGN_KEY_CHECKS = 0`) during import and re-enables them after.
+     - Handles table prefix mismatches cleanly if the backup's `table_prefix` differs from the current site's `$wpdb->prefix` (warn clearly in UI/logs and preserve current `swv_settings` + active plugin entry so the plugin stays active during restore).
+   - `class-swv-restore-engine.php`:
+     - Orchestrates a restore job for a selected local `backup_id`, validating `manifest.json`, confirming all expected `wp-content-part-N.zip` files and the database file exist, and verifying `realpath()` stays strictly inside `SWV_Storage::get_backup_dir()`.
+     - Maintains `restore-state.json` inside `SWV_Storage::get_backup_dir()` (never inside a folder that gets overwritten) and acquires a `restore.lock` file.
+     - Preserves critical safety folders/files while extracting `wp-content-part-N.zip` chunks:
+       - Never overwrite or delete `wp-content/swv-backups/` (the plugin's backup directory).
+       - Never overwrite `wp-content/plugins/simple-wp-vault/` while a restore is actively running.
+       - Extract zip parts sequentially in batches (e.g., ~150 entries or ~10 seconds per step) using `ZipArchive`.
+     - **Automatic Domain/URL Detection:**
+       - Compares `manifest.json`'s `site_url` and `home_url` against the current site's `get_site_url()` and `get_home_url()` (normalized without trailing slashes).
+       - If the domain/URL changed (e.g., `http://localhost/oldsite` → `https://newdomain.com`), automatically sets `needs_url_replace: true` and runs the serialization-safe `SWV_Serializer` phase after DB import—also updating both `http://` and `https://` variants if applicable.
+     - Phases executed step-by-step via `run_step()`:
+       1. `init` — validate backup set, verify checksum/existence, acquire `restore.lock`, snapshot current `swv_settings` & `active_plugins` safety note, detect URL changes.
+       2. `extract_files` — extract each `wp-content-part-N.zip` in batches, skipping `swv-backups/` and `plugins/simple-wp-vault/`.
+       3. `import_db` — import `database.sql.gz` / `database.sql` in byte-offset batches.
+       4. `replace_urls` — (only if `needs_url_replace` is true) run batched serialization-safe search-and-replace across tables, including `siteurl` and `home` in `options`.
+       5. `finalize` — flush rewrite rules (`flush_rewrite_rules()`), clear WordPress object cache (`wp_cache_flush()`), ensure `simple-wp-vault/simple-wp-vault.php` remains active, remove `restore-state.json` and `restore.lock`, and log completion summary.
+     - Supports `cancel_restore()` (releases lock and removes `restore-state.json`).
+
+2. AJAX Endpoints (`class-swv-ajax.php`):
+   - Register exclusively via `wp_ajax_swv_*` (NO `register_rest_route`):
+     - `wp_ajax_swv_start_restore` — verifies `swv_admin_nonce` + `current_user_can( 'manage_options' )`, validates `backup_id` and confirmation flag, initializes restore state, returns detected URL change preview (`old_url`, `new_url`, `needs_url_replace`, `table_prefix_warning`).
+     - `wp_ajax_swv_step_restore` — executes one step of `SWV_Restore_Engine::run_step()`, returns `{ phase, progress_percent, message, done, url_replaced }`.
+     - `wp_ajax_swv_cancel_restore` — cancels an active restore and cleans up the lock file.
+
+3. Restore Tab UI (`class-swv-admin.php`, `assets/css/swv-admin.css`, `assets/js/swv-admin.js`):
+   - Build a clean **Restore** tab with:
+     - **Backup selector dropdown/list** populated with complete local backup sets (showing Date, ID, Size, Original URL, and whether URL replacement will run automatically).
+     - Clear **Safety Warning Banner** advising users to confirm before overwriting the current database and `wp-content/` files, plus a required confirmation checkbox ("I understand this will overwrite my current database and wp-content files").
+     - **"Start One-Click Restore"** button that triggers the batched Vanilla JS `fetch()` loop calling `swv_start_restore` → repeated `swv_step_restore` until `done: true`.
+     - Animated **Restore Progress Panel** showing current phase (Validating → Extracting Files → Importing Database → Updating URLs → Finalizing), percentage bar, and a **Cancel** button.
+     - Post-restore notice reminding the user to log in again with the restored site's admin credentials and re-save **Settings → Permalinks** if needed.
+     - **Collapsible "Manual Restore / Large Site Migration Guide"** card at the bottom detailing Option B (upload & extract `wp-content-part-N.zip` via FTP/File Manager, import `database.sql.gz` via phpMyAdmin/WP-CLI, and run URL search-replace if migrating domains).
+   - Zero jQuery dependency and zero REST API routes.
+
+4. Security & Isolation Check:
+   - Strictly `swv_` / `SWV_` prefixes everywhere.
+   - Verify nonces and `current_user_can( 'manage_options' )` on every AJAX action.
+   - Escape all UI output (`esc_html`, `esc_attr`) and enforce `realpath()` containment on every file operation.
+   - Verify zero PHP warnings, deprecated notices, or fatal errors on PHP 8.x in XAMPP.
+
+Do NOT build Google Drive OAuth or uploads yet—keep this prompt strictly to Phase 4.
+
+### Prompt 5 ###
+
+Read PRD.md, SKILLS.md, and AGENT.md carefully before writing any code.
+
+Your task for Phase 5 (final phase) is to integrate Google Drive Bring-Your-Own OAuth 2.0, dedicated Folder ID targeting, resumable chunked uploads, and scheduled uploads for "Simple WP Vault" (slug: `simple-wp-vault`, prefix: `swv_` / `SWV_`). Communicate strictly via `admin-ajax.php` (plus the single standard Google OAuth admin redirect callback on `admin.php`)—zero custom REST API routes.
+
+Requirements:
+1. New Classes under `includes/` (autoload cleanly, `swv_` / `SWV_` prefix, NO heavy Composer dependencies—use WordPress HTTP API `wp_remote_post()` / `wp_remote_request()` or PHP cURL streaming):
+   - `class-swv-gdrive-auth.php`:
+     - Stores BYO credentials inside `swv_settings` (never exposing `client_secret` or tokens in front-end JS responses; mask secret inputs in the UI):
+       - `gdrive_client_id`
+       - `gdrive_client_secret`
+       - `gdrive_folder_id` (dedicated target folder ID in Google Drive)
+       - `gdrive_access_token`
+       - `gdrive_refresh_token`
+       - `gdrive_token_expires_at`
+       - `gdrive_connected_email` (optional display metadata from Drive `about?fields=user`)
+     - OAuth 2.0 flow using scope `https://www.googleapis.com/auth/drive.file` (minimal scope so the plugin only accesses files it creates or inside the target folder):
+       - Build authorization URL (`https://accounts.google.com/o/oauth2/v2/auth`) with `access_type=offline`, `prompt=consent`, and a cryptographic `state` nonce stored in a short-lived transient (`swv_gdrive_oauth_state`).
+       - Redirect URI points to the plugin's own admin page: `admin_url( 'admin.php?page=simple-wp-vault&tab=gdrive&swv_gdrive_callback=1' )`.
+       - Handle callback cleanly in `admin_init`: verify `manage_options` capability, verify `state` transient, exchange `code` at `https://oauth2.googleapis.com/token`, save tokens, fetch user email for status display, log connection, and redirect cleanly back to the Google Drive tab without query noise.
+     - Provide `get_valid_access_token()` which automatically refreshes expired access tokens using `gdrive_refresh_token` and persists the new token.
+     - Provide `test_folder_access( $folder_id )` calling `GET https://www.googleapis.com/drive/v3/files/{folder_id}?fields=id,name,mimeType` to verify the folder exists and is writable/accessible.
+     - Provide `disconnect()` to clear stored tokens cleanly (without deleting any files on Google Drive).
+
+   - `class-swv-gdrive-uploader.php`:
+     - Uses **Google Drive API v3 Resumable Upload** (`https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable`) so large 50 MB zip parts upload in safe chunks (e.g., 2 MB–5 MB per HTTP `PUT` chunk using `Content-Range` headers) without exceeding PHP memory or execution timeouts.
+     - Creates a per-backup subfolder inside the admin's `gdrive_folder_id` named after the `backup_id` (e.g., `swv-backup-YYYYMMDD-HHMMSS-<hash>`) or uploads directly with clear filename prefix if subfolder creation isn't possible, recording `gdrive_folder_id` and `gdrive_uploaded_files[]` inside the local backup's `manifest.json` (plus a `gdrive_status`: `pending` | `uploading` | `uploaded` | `failed`).
+     - Supports stateful batched execution via `upload_step( $backup_id )` reading/updating `gdrive-upload-state.json` (tracking current file index, active resumable session URI, and byte offset).
+     - Strict rule: **NEVER auto-delete or prune files on Google Drive.** Local retention (`SWV_Retention`) remains strictly local-only.
+     - Wire `swv_scheduled_gdrive_upload_event` in `SWV_Scheduler`:
+       - When `gdrive_schedule_enabled` is true and Drive is connected, find the latest completed local backup not yet marked `gdrive_status: uploaded` and execute resumable upload steps (re-scheduling a single immediate continuation event `swv_continue_gdrive_upload_event` if more chunks remain).
+       - If `gdrive_upload_frequency` is `after_backup`, trigger `swv_continue_gdrive_upload_event` automatically at the end of `SWV_Backup_Engine::finalize()`.
+
+2. AJAX Endpoints (`class-swv-ajax.php`):
+   - Register exclusively via `wp_ajax_swv_*` (NO `register_rest_route`):
+     - `wp_ajax_swv_save_gdrive_settings` — verifies `swv_admin_nonce` + `manage_options`, saves `client_id`, `client_secret` (keep existing if blank/masked), and `folder_id`.
+     - `wp_ajax_swv_gdrive_test_connection` — checks token validity and verifies `gdrive_folder_id` access, returning folder name and account email.
+     - `wp_ajax_swv_gdrive_disconnect` — clears OAuth tokens and logs disconnection.
+     - `wp_ajax_swv_start_gdrive_upload` — initializes `gdrive-upload-state.json` for a given `backup_id`.
+     - `wp_ajax_swv_step_gdrive_upload` — uploads the next 2–5 MB chunk via `SWV_GDrive_Uploader::upload_step()`, returning `{ progress_percent, current_file, message, done }`.
+
+3. Admin UI Updates (`class-swv-admin.php`, `assets/css/swv-admin.css`, `assets/js/swv-admin.js`):
+   - **Google Drive tab:**
+     - Connection status badge (`Connected as user@gmail.com` / `Not Connected`).
+     - Form fields: **Client ID**, **Client Secret** (password input with masked placeholder if already saved), and **Google Drive Folder ID** (with a brief helper note showing how to copy the ID from the folder URL).
+     - Read-only **Authorized Redirect URI** box with a one-click **Copy** button so admins can paste the exact callback URL into Google Cloud Console.
+     - Buttons: **Save Credentials**, **Connect Google Drive**, **Test Folder Access**, and **Disconnect**.
+     - Clear notice box stating: *"Retention rules apply to local server backups only. Files uploaded to Google Drive are never auto-deleted."*
+     - Collapsible **Quick Google Cloud Setup Guide** (Create project → Enable Google Drive API → Configure OAuth consent screen → Create OAuth 2.0 Web Client ID → Paste Redirect URI → Copy credentials here).
+   - **Backups tab:**
+     - Add a **Google Drive Status** column (`Uploaded` / `Not Uploaded` / `Failed`) and an **"Upload to Drive"** button on each completed local backup row (visible/enabled when Drive is connected) with a live progress bar powered by Vanilla JS `fetch()` polling.
+
+4. Final Polish & Isolation Verification:
+   - Scan the entire plugin directory to confirm:
+     - Zero occurrences of `register_rest_route`.
+     - Zero jQuery dependencies required in `swv-admin.js`.
+     - Every PHP class, function, option, transient, nonce, and cron hook uses `swv_` / `SWV_` prefixes.
+     - All user outputs are escaped (`esc_html`, `esc_attr`, `esc_url`) and all inputs are sanitized.
+     - Every file deletion/read checks `realpath()` containment inside `SWV_Storage::get_backup_dir()`.
+     - Update `uninstall.php` to verify it clears `swv_settings`, `swv_gdrive_oauth_state` transient, and all `swv_*` cron hooks cleanly without touching user backups or Google Drive files.
+   - Verify zero PHP warnings, deprecated notices, or fatal errors on PHP 8.x in XAMPP.
